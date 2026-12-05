@@ -23,6 +23,8 @@
 #         clean-folder: f2b, then permanently delete the folder files found in the new archive
 #                       (same path + size); anything not in Borg is kept. Needs --yes off a terminal.
 #                       --no-backup: skip the f2b, check against the newest archives already in the repo
+#                       --unverified: backup drive not needed - delete WITHOUT checking Borg (keeps files that
+#                       arrived after this computer's last successful Borg backup, if one is on record)
 #   --full        everything on the phone, not just images & videos (own archive series "phone-full")
 #   --archive REF archive for b2f/b2p without the picker (Borg 2: aid:<id prefix>; Borg 1: archive name)
 #   --yes         don't ask for confirmation (timers/scripts)
@@ -88,7 +90,7 @@ CONF="${PHONE_BACKUP_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/phone-backup.conf}"
 [ -r "$CONF" ] && . "$CONF"
 
 EXCLUDE_CLI=(); SHOWEX=0; TARGET=""
-NEW_REPO=""; ENC=none; TO_REPO=""; TO_MAJOR=""; DELETE_SRC=0; CLEAN_NOBACKUP=0; CLI_REPO=""; STATUS=0; LISTARCH=0
+NEW_REPO=""; ENC=none; TO_REPO=""; TO_MAJOR=""; DELETE_SRC=0; CLEAN_NOBACKUP=0; CLEAN_UNVERIFIED=0; CLI_REPO=""; STATUS=0; LISTARCH=0
 MODE=""; ARCHREF=""; YES=0; COMPACT=0; PRUNE=1; PLAIN=0; FULL=0; FULL_SET=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -119,6 +121,7 @@ while [ $# -gt 0 ]; do
     --to-borg) TO_MAJOR="${2:-}"; shift ;;
     --delete-source) DELETE_SRC=1 ;;
     --no-backup) CLEAN_NOBACKUP=1 ;;
+    --unverified) CLEAN_UNVERIFIED=1; CLEAN_NOBACKUP=1 ;;
     --status) STATUS=1 ;;
     --list-archives) LISTARCH=1 ;;
     -h|--help) sed -n '2,/^set -uo/p' "$0" | sed '$d'; exit 0 ;;
@@ -139,6 +142,7 @@ mkdir -p "$STATE" "$WORK_DIR/tmp" || exit 1
 export TMPDIR="$WORK_DIR/tmp"
 [ -z "$CACHE_DIR" ] || export BORG_CACHE_DIR="$CACHE_DIR"
 LOG="$STATE/backup-$(date +%Y-%m-%d_%H-%M).log"
+LAST_BORG="$STATE/last-borg-backup"
 
 set_repo() {   # set_repo MAJOR PATH
   BORG_MAJOR=$1; REPO=$2
@@ -292,8 +296,10 @@ mode_blockers() {
   local m=$1 out=()
   case "$m" in p2f|p2b|p2fb|f2p|b2p)
     phone_ready || out+=("the phone isn't connected - plug it in, unlock it and pick 'File transfer' in the USB notification") ;; esac
-  case "$m" in p2b|f2b|b2f|b2p|clean-folder|prune|compact|check|unlock|transfer)
+  case "$m" in p2b|f2b|b2f|b2p|prune|compact|check|unlock|transfer)
     repo_ready || out+=("$(repo_missing_msg)") ;;
+  clean-folder) [ "$CLEAN_UNVERIFIED" = 1 ] || repo_ready \
+    || out+=("$(repo_missing_msg) (or pass --unverified to delete without checking)") ;;
   apply-excludes) case "$TARGET" in borg|both) repo_ready || out+=("$(repo_missing_msg)") ;; esac ;; esac
   case "$m" in f2b|f2p|clean-folder)
     ls -d "$DEST"/*/ >/dev/null 2>&1 || out+=("there is no folder copy in $DEST") ;; esac
@@ -539,6 +545,7 @@ op_borg_create() {
   done
   cd "$HOME" || true
   [ $rc -ne 2 ] || { log "borg create failed"; return 2; }
+  printf '%s\n' "$REPO" > "$LAST_BORG"   # mtime = when this computer last backed up to Borg successfully
 
   if [ $PRUNE = 1 ]; then
     log "prune old phone archives"
@@ -610,7 +617,26 @@ op_clean_folder() {
   for d in "$DEST"/*/; do [ -d "$d" ] && devs+=("${d%/}"); done
   [ ${#devs[@]} -gt 0 ] || { log "no folder copy in $DEST - nothing to clean up"; return 0; }
 
-  if [ "$CLEAN_NOBACKUP" = 1 ]; then
+  if [ "$CLEAN_UNVERIFIED" = 1 ]; then
+    # No repo to check against. Keep files that arrived in the folder (ctime: set when rsync wrote them here)
+    # after this computer's last successful Borg backup to this repo - they may never have reached Borg.
+    local since=""
+    if [ -f "$LAST_BORG" ] && [ "$(cat "$LAST_BORG")" = "$REPO" ]; then
+      since=$(stat -c %Y "$LAST_BORG")
+      log "UNVERIFIED cleanup: not checking Borg. Last Borg backup from this computer: $(date -r "$LAST_BORG" '+%F %T')"
+      log "  files that arrived in the folder after that are kept"
+    else
+      log "UNVERIFIED cleanup: not checking Borg, and there is no record of a Borg backup to $REPO from this computer"
+      log "  (the record starts with the next Borg backup) - EVERY file in the folder copy will be deleted"
+    fi
+    for d in "${devs[@]}"; do
+      while IFS=' ' read -r ct size path; do
+        [ -n "$path" ] || continue
+        if [ -n "$since" ] && [ "${ct%.*}" -ge "$since" ]; then kept+=("${d#"$DEST"/}/$path"); n_keep=$((n_keep+1))
+        else victims+=("$d/$path"); n_del=$((n_del+1)); b_del=$((b_del+size)); fi
+      done < <(cd "$d" && find . -type f -printf '%C@ %s %P\n')
+    done
+  elif [ "$CLEAN_NOBACKUP" = 1 ]; then
     log "step 1/3: skipping the backup; using the newest archives already in $REPO"
     borg_check_repo
     for s in phone-media phone-full; do
@@ -623,8 +649,8 @@ op_clean_folder() {
     [ $r -ne 2 ] || { log "the Borg backup failed - NOT deleting anything"; return 2; }
   fi
 
-  log "step 2/3: checking every file against the archive(s)"
-  for d in "${devs[@]}"; do
+  [ "$CLEAN_UNVERIFIED" = 1 ] || log "step 2/3: checking every file against the archive(s)"
+  [ "$CLEAN_UNVERIFIED" = 1 ] || for d in "${devs[@]}"; do
     [ "$CLEAN_NOBACKUP" = 1 ] || refs=(${CREATED_REF[$d]:+"${CREATED_REF[$d]}"})
     if [ ${#refs[@]} -eq 0 ]; then log "$(basename "$d"): no new archive - keeping all its files"; continue; fi
     local -A inarch=()   # "size path" of every regular file in the archive(s)
@@ -644,18 +670,23 @@ op_clean_folder() {
   done
 
   if [ $n_keep -gt 0 ]; then
-    log "$n_keep file(s) are NOT in Borg and will be KEPT, e.g.:"
+    if [ "$CLEAN_UNVERIFIED" = 1 ]; then log "$n_keep file(s) are newer than the last Borg backup and will be KEPT, e.g.:"
+    else log "$n_keep file(s) are NOT in Borg and will be KEPT, e.g.:"; fi
     for v in "${kept[@]:0:10}"; do log "    $v"; done
     [ $n_keep -gt 10 ] && log "    ... and $((n_keep-10)) more"
-    [ "$CLEAN_NOBACKUP" = 1 ] && log "  (not in the newest archives - run the cleanup WITH the backup step to archive them first)"
+    [ "$CLEAN_UNVERIFIED" = 1 ] && log "  (they arrived after the last Borg backup - plug the drive in and back up first)"
+    [ "$CLEAN_UNVERIFIED" = 0 ] && [ "$CLEAN_NOBACKUP" = 1 ] && log "  (not in the newest archives - run the cleanup WITH the backup step to archive them first)"
     [ "$CLEAN_NOBACKUP" = 0 ] && [ $FULL = 0 ] && log "  (media-only backup: non-media files aren't archived. Use --full / 'Everything' to include them.)"
   fi
   [ $n_del -gt 0 ] || { log "nothing to delete"; return $([ $n_keep -eq 0 ] && echo 0 || echo 1); }
 
-  log "step 3/3: $n_del file(s), $(numfmt --to=iec --suffix=B $b_del), are safely in Borg and can be deleted from $DEST"
+  if [ "$CLEAN_UNVERIFIED" = 1 ]; then local q="Permanently delete these $n_del file(s) ($(numfmt --to=iec --suffix=B $b_del)) from the folder copy WITHOUT checking Borg?"
+    log "$n_del file(s), $(numfmt --to=iec --suffix=B $b_del), would be deleted from $DEST (NOT checked against Borg)"
+  else local q="Permanently delete these $n_del file(s) ($(numfmt --to=iec --suffix=B $b_del)) from the folder copy? They stay in Borg."
+    log "step 3/3: $n_del file(s), $(numfmt --to=iec --suffix=B $b_del), are safely in Borg and can be deleted from $DEST"; fi
   if [ "$YES" = 0 ]; then
     [ $INTERACTIVE = 1 ] || fail "refusing to delete without --yes"
-    confirm "Permanently delete these $n_del file(s) ($(numfmt --to=iec --suffix=B $b_del)) from the folder copy? They stay in Borg." \
+    confirm "$q" \
       || { log "cancelled - nothing deleted"; return 0; }
   fi
   for v in "${victims[@]}"; do
@@ -911,6 +942,16 @@ if [ -z "$MODE" ] && [ $STATUS = 0 ] && [ $LISTARCH = 0 ] && [ $SHOWEX = 0 ]; th
       "$MENU_X") extras_menu; continue ;;
       *) exit 0 ;;
     esac
+    if [ "$MODE" = clean-folder ] && ! repo_ready && ls -d "$DEST"/*/ >/dev/null 2>&1; then
+      echo; echo "The backup drive isn't plugged in, so the folder can't be checked against Borg." >&2
+      lb="no Borg backup from this computer is on record"
+      [ -f "$LAST_BORG" ] && lb="last Borg backup from this computer: $(date -r "$LAST_BORG" '+%F %H:%M')"
+      echo "($lb)" >&2
+      cl=$(choose "Clean up anyway?" \
+        "No - go back (plug the drive in to have every file checked first)" \
+        "Yes - delete the folder copy WITHOUT checking Borg") || exit 0
+      case "$cl" in Yes*) CLEAN_UNVERIFIED=1; CLEAN_NOBACKUP=1 ;; *) MODE=""; continue ;; esac
+    fi
     if [ "$MODE" = p2fb ] && ! repo_ready; then
       echo "Note: $(repo_missing_msg) - only the folder copy will be made." >&2
     fi
