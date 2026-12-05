@@ -22,9 +22,10 @@ repo, or both - and gets them back onto the computer or the phone again. It has 
 | Folder → Borg | archive the folder from the previous sync |
 | Folder → Phone | copy the folder back to the phone |
 | Borg archive → Folder / Phone | pick an archive from a list; it is mounted read-only and rsynced out, so no temporary copy is needed |
+| Clean up folder copy | for when you're done with the copy on this computer and only want the Borg repo: archives the folder into Borg first, checks every file is in that new archive (same path and size), then **permanently deletes** those files from the folder. Anything not in Borg (e.g. non-media files in a media-only run, or excluded files) is kept and listed. Asks before deleting; scripts need `--mode clean-folder --yes`. Get it back any time with Borg archive → Folder |
 
 * Default scope is **images & videos** from every folder on the phone (DCIM, Pictures, Download, WhatsApp media, ...), folder structure kept. `--full` (or the menu question) takes everything visible over MTP, in its own archive series (`phone-full`).
-* Nothing is ever deleted. Restores never overwrite a file that already exists at the target.
+* Nothing is deleted unless you choose *Clean up folder copy* or *Apply exclusions* (both ask first). Restores never overwrite a file that already exists at the target.
 * Re-runs are incremental. Files are compared by name and size (MTP timestamps aren't reliable).
 * Works with the phone in **File transfer** mode. "Transferring images" (PTP) needs `gvfs-gphoto2` and only exposes DCIM-type folders; it isn't supported by the script.
 
@@ -48,7 +49,7 @@ CONF
 
 Borg 1 is the default. For **Borg 2 (experimental)**, set `BORG_MAJOR=2`, `BORG2_BIN` and `BORG2_REPO` in the config (or use `--borg2`). Archives are called `phone-media-<date>` on Borg 1 and form a `phone-media` series on Borg 2. If your repo has no passphrase, set `BORG_UNENCRYPTED=1`. See the top of the script for every setting.
 
-Plug the phone in, unlock it, pick **File transfer** in the USB notification, then run the script. For unattended runs use `--mode p2fb --yes` (modes: `p2f p2b p2fb f2b f2p b2f b2p`; restores also need `--archive`).
+Plug the phone in, unlock it, pick **File transfer** in the USB notification, then run the script. For unattended runs use `--mode p2fb --yes` (modes: `p2f p2b p2fb f2b f2p b2f b2p clean-folder`; restores also need `--archive`).
 
 ## Experimental: history copies of the folder
 

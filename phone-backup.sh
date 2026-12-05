@@ -11,12 +11,17 @@
 #   Folder   -> Phone         copy the folder copy back to the phone
 #   Borg     -> Folder        pick an archive, restore it into the folder copy
 #   Borg     -> Phone         pick an archive, restore it to the phone
+#   Clean up folder copy      archive the folder into Borg, check every file is in that archive,
+#                             then DELETE the folder copy from this computer (keeps only Borg)
 #
 # By default only images and videos are handled. --full (or the menu question) takes everything
-# visible over MTP. Nothing is ever deleted, and restores never overwrite files that already exist.
+# visible over MTP. Nothing is deleted except by "clean up folder copy" / apply-excludes (both ask first),
+# and restores never overwrite files that already exist.
 #
 # Usage: phone-backup.sh [--mode MODE] [--full] [--archive REF] [--yes] [options]
-#   MODE: p2f p2b p2fb f2b f2p b2f b2p   (also: computer=p2f, borg=p2b, both=p2fb)
+#   MODE: p2f p2b p2fb f2b f2p b2f b2p clean-folder   (also: computer=p2f, borg=p2b, both=p2fb)
+#         clean-folder: f2b, then permanently delete the folder files found in the new archive
+#                       (same path + size); anything not in Borg is kept. Needs --yes off a terminal.
 #   --full        everything on the phone, not just images & videos (own archive series "phone-full")
 #   --archive REF archive for b2f/b2p without the picker (Borg 2: aid:<id prefix>; Borg 1: archive name)
 #   --yes         don't ask for confirmation (timers/scripts)
@@ -119,7 +124,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-case "$MODE" in computer|p2c) MODE=p2f ;; borg) MODE=p2b ;; both|p2cb) MODE=p2fb ;; c2b) MODE=f2b ;; c2p) MODE=f2p ;; b2c) MODE=b2f ;; esac
+case "$MODE" in computer|p2c) MODE=p2f ;; clean|cleanup|clean-up) MODE=clean-folder ;; borg) MODE=p2b ;; both|p2cb) MODE=p2fb ;; c2b) MODE=f2b ;; c2p) MODE=f2p ;; b2c) MODE=b2f ;; esac
 case "$HISTORY" in ""|reflink|hardlink) ;; *) echo "--history must be reflink or hardlink" >&2; exit 64 ;; esac
 [ -n "$HISTORY_DIR" ] || HISTORY_DIR="$DEST-history"
 
@@ -203,6 +208,7 @@ MENU_F2B="Folder → Borg       (archive the folder copy)"
 MENU_F2P="Folder → Phone      (copy back to the phone)"
 MENU_B2F="Borg archive → Folder   (pick an archive)"
 MENU_B2P="Borg archive → Phone      (pick an archive)"
+MENU_CLR="Clean up folder copy  (archive it to Borg, then delete it here)"
 MENU_X="More...  (repos, transfer between repos, maintenance)"
 MENU_Q="Quit"
 
@@ -477,6 +483,7 @@ op_phone_to_computer() {
 # Create a Borg archive from SOURCE=phone|computer. Returns 0 ok, 1 warnings, 2 failed.
 op_borg_create() {
   local source=$1 dirs=() d storage src=() rc=0 r name
+  declare -gA CREATED_REF=()   # device folder -> archive ref made this run (used by clean-folder)
   borg_check_repo_soft || return 2
   if [ "$source" = phone ]; then while IFS= read -r d; do dirs+=("$d"); done <<< "$mounts"
   else for d in "$DEST"/*/; do [ -d "$d" ] && dirs+=("${d%/}"); done; fi
@@ -492,11 +499,16 @@ op_borg_create() {
     [ ${#src[@]} -gt 0 ] || continue
     log "borg $BORG_MAJOR: archiving the $([ "$source" = computer ] && echo folder || echo phone) copy of $(basename "$d")"
     if [ "$BORG_MAJOR" = 1 ]; then
-      "$BORG" create "${args[@]}" "::$SERIES-$(date +%Y-%m-%d_%H-%M)" "${src[@]}"
+      name="$SERIES-$(date +%Y-%m-%d_%H-%M)"
+      "$BORG" create "${args[@]}" "::$name" "${src[@]}"
     else
       "$BORG" create "${args[@]}" --tags phone --comment "phone-backup.sh ($source)" "$SERIES" "${src[@]}"
     fi
     r=$?
+    if [ $r -eq 0 ] || is_warn $r; then
+      if [ "$BORG_MAJOR" = 1 ]; then CREATED_REF["$d"]=$name
+      else CREATED_REF["$d"]=$("$BORG" repo-list -a "$SERIES" --sort-by timestamp --format 'aid:{id}{NL}' 2>/dev/null | tail -1); fi
+    fi
     if [ $r -ne 0 ]; then if is_warn $r; then [ $rc -eq 0 ] && rc=1; else rc=2; fi; fi
   done
   cd "$HOME" || true
@@ -557,6 +569,60 @@ op_restore() {
   cleanup
   [ $rc -eq 0 ] && log "restore finished"
   return $rc
+}
+
+# Clean up the folder copy: archive it into Borg (f2b), then delete only the files that the NEW archive
+# is confirmed to hold (regular file, same path, same size). Anything else stays. Asks first (or --yes).
+op_clean_folder() {
+  local d ref out typ size path r n_del=0 b_del=0 n_keep=0 v err failed=0 victims=() kept=() devs=()
+  for d in "$DEST"/*/; do [ -d "$d" ] && devs+=("${d%/}"); done
+  [ ${#devs[@]} -gt 0 ] || { log "no folder copy in $DEST - nothing to clean up"; return 0; }
+
+  log "step 1/3: archiving the folder copy into $BORG_NAME first"
+  op_borg_create computer; r=$?
+  [ $r -ne 2 ] || { log "the Borg backup failed - NOT deleting anything"; return 2; }
+
+  log "step 2/3: checking every file against the new archive"
+  for d in "${devs[@]}"; do
+    ref=${CREATED_REF[$d]:-}
+    if [ -z "$ref" ]; then log "$(basename "$d"): no new archive - keeping all its files"; continue; fi
+    local -A inarch=()
+    if [ "$BORG_MAJOR" = 1 ]; then out=$("$BORG" list --format '{type} {size} {path}{NL}' "::$ref" 2>&1)
+    else out=$("$BORG" list --format '{type} {size} {path}{NL}' "$ref" 2>&1); fi
+    if [ $? -ne 0 ]; then log "$(basename "$d"): could not list archive $ref - keeping all its files: $out"; continue; fi
+    while IFS=' ' read -r typ size path; do [ "$typ" = - ] && inarch["$path"]=$size; done <<< "$out"
+    log "$(basename "$d"): archive $ref holds ${#inarch[@]} file(s)"
+    while IFS=' ' read -r size path; do
+      [ -n "$path" ] || continue
+      if [ "${inarch[$path]:-x}" = "$size" ]; then victims+=("$d/$path"); n_del=$((n_del+1)); b_del=$((b_del+size))
+      else kept+=("${d#"$DEST"/}/$path"); n_keep=$((n_keep+1)); fi
+    done < <(cd "$d" && find . -type f -printf '%s %P\n')
+    unset inarch
+  done
+
+  if [ $n_keep -gt 0 ]; then
+    log "$n_keep file(s) are NOT in the new archive and will be KEPT, e.g.:"
+    for v in "${kept[@]:0:10}"; do log "    $v"; done
+    [ $n_keep -gt 10 ] && log "    ... and $((n_keep-10)) more"
+    [ $FULL = 0 ] && log "  (media-only backup: non-media files aren't archived. Use --full / 'Everything' to include them.)"
+  fi
+  [ $n_del -gt 0 ] || { log "nothing to delete"; return $([ $n_keep -eq 0 ] && echo 0 || echo 1); }
+
+  log "step 3/3: $n_del file(s), $(numfmt --to=iec --suffix=B $b_del), are safely in Borg and can be deleted from $DEST"
+  if [ "$YES" = 0 ]; then
+    [ $INTERACTIVE = 1 ] || fail "refusing to delete without --yes"
+    confirm "Permanently delete these $n_del file(s) ($(numfmt --to=iec --suffix=B $b_del)) from the folder copy? They stay in Borg." \
+      || { log "cancelled - nothing deleted"; return 0; }
+  fi
+  for v in "${victims[@]}"; do
+    case "$v" in "$DEST"/*/*) ;; *) failed=$((failed+1)); continue ;; esac   # only ever inside the folder copy
+    if [ -f "$v" ] && [ ! -L "$v" ] && err=$(rm -f -- "$v" 2>&1); then :; else failed=$((failed+1)); log "could not delete ${v#"$DEST"/}: $err"; fi
+  done
+  for d in "${devs[@]}"; do find "$d" -depth -type d -empty -delete 2>/dev/null; done   # empty folders only
+  log "deleted $((n_del-failed)) file(s) from the folder copy; $((n_keep+failed)) file(s) left there"
+  [ -d "$HISTORY_DIR" ] && log "note: history copies in $HISTORY_DIR were not touched"
+  log "to get them back later: Borg archive -> Folder (b2f)"
+  [ $failed -eq 0 ] && [ $n_keep -eq 0 ]
 }
 
 # ---- extras: repos, transfer, maintenance (optional; not needed for ordinary phone backups) -----------
@@ -791,10 +857,10 @@ if [ -z "$MODE" ] && [ $STATUS = 0 ] && [ $LISTARCH = 0 ] && [ $SHOWEX = 0 ]; th
   [ $INTERACTIVE = 1 ] || fail "no terminal to ask on; pass --mode (see --help)"
   while :; do
     banner
-    pick=$(choose "What do you want to do?" "$MENU_P2F" "$MENU_P2B" "$MENU_P2FB" "$MENU_F2B" "$MENU_F2P" "$MENU_B2F" "$MENU_B2P" "$MENU_X" "$MENU_Q") || exit 0
+    pick=$(choose "What do you want to do?" "$MENU_P2F" "$MENU_P2B" "$MENU_P2FB" "$MENU_F2B" "$MENU_F2P" "$MENU_B2F" "$MENU_B2P" "$MENU_CLR" "$MENU_X" "$MENU_Q") || exit 0
     case "$pick" in
       "$MENU_P2F") MODE=p2f ;; "$MENU_P2B") MODE=p2b ;; "$MENU_P2FB") MODE=p2fb ;;
-      "$MENU_F2B") MODE=f2b ;; "$MENU_F2P") MODE=f2p ;; "$MENU_B2F") MODE=b2f ;; "$MENU_B2P") MODE=b2p ;;
+      "$MENU_F2B") MODE=f2b ;; "$MENU_F2P") MODE=f2p ;; "$MENU_B2F") MODE=b2f ;; "$MENU_B2P") MODE=b2p ;; "$MENU_CLR") MODE=clean-folder ;;
       "$MENU_X") extras_menu; continue ;;
       *) exit 0 ;;
     esac
@@ -820,7 +886,7 @@ if [ $STATUS = 1 ]; then
 fi
 if [ $LISTARCH = 1 ]; then borg_check_repo; list_archives | cut -d'|' -f1,2; exit 0; fi
 
-case "$MODE" in prune|compact|check|unlock|init|transfer|apply-excludes) ;; p2f|p2b|p2fb|f2b|f2p|b2f|b2p) ;; *) fail "bad --mode '$MODE' (see --help)" ;; esac
+case "$MODE" in prune|compact|check|unlock|init|transfer|apply-excludes) ;; p2f|p2b|p2fb|f2b|f2p|b2f|b2p|clean-folder) ;; *) fail "bad --mode '$MODE' (see --help)" ;; esac
 if [ $ASK = 1 ] && [ $FULL_SET = 0 ] && [ "$MODE" != b2f ] && [ "$MODE" != b2p ]; then
   inc=$(choose "What should be included?" "Images & videos only (default)" "Everything (full backup - can be much bigger)") || exit 0
   case "$inc" in Everything*) FULL=1 ;; esac
@@ -861,6 +927,7 @@ case "$MODE" in
   f2p) op_computer_to_phone || overall=2 ;;
   b2f) op_restore computer || overall=2 ;;
   b2p) op_restore phone || overall=2 ;;
+  clean-folder) op_clean_folder; r=$?; [ $r -eq 0 ] || overall=$(( r == 2 ? 2 : 1 )) ;;
   prune) x_prune || overall=2 ;;
   compact) x_compact || overall=2 ;;
   check) x_check || overall=2 ;;
