@@ -22,6 +22,7 @@
 #   MODE: p2f p2b p2fb f2b f2p b2f b2p clean-folder   (also: computer=p2f, borg=p2b, both=p2fb)
 #         clean-folder: f2b, then permanently delete the folder files found in the new archive
 #                       (same path + size); anything not in Borg is kept. Needs --yes off a terminal.
+#                       --no-backup: skip the f2b, check against the newest archives already in the repo
 #   --full        everything on the phone, not just images & videos (own archive series "phone-full")
 #   --archive REF archive for b2f/b2p without the picker (Borg 2: aid:<id prefix>; Borg 1: archive name)
 #   --yes         don't ask for confirmation (timers/scripts)
@@ -87,7 +88,7 @@ CONF="${PHONE_BACKUP_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/phone-backup.conf}"
 [ -r "$CONF" ] && . "$CONF"
 
 EXCLUDE_CLI=(); SHOWEX=0; TARGET=""
-NEW_REPO=""; ENC=none; TO_REPO=""; TO_MAJOR=""; DELETE_SRC=0; CLI_REPO=""; STATUS=0; LISTARCH=0
+NEW_REPO=""; ENC=none; TO_REPO=""; TO_MAJOR=""; DELETE_SRC=0; CLEAN_NOBACKUP=0; CLI_REPO=""; STATUS=0; LISTARCH=0
 MODE=""; ARCHREF=""; YES=0; COMPACT=0; PRUNE=1; PLAIN=0; FULL=0; FULL_SET=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -117,6 +118,7 @@ while [ $# -gt 0 ]; do
     --to-repo) TO_REPO="${2:-}"; shift ;;
     --to-borg) TO_MAJOR="${2:-}"; shift ;;
     --delete-source) DELETE_SRC=1 ;;
+    --no-backup) CLEAN_NOBACKUP=1 ;;
     --status) STATUS=1 ;;
     --list-archives) LISTARCH=1 ;;
     -h|--help) sed -n '2,/^set -uo/p' "$0" | sed '$d'; exit 0 ;;
@@ -274,6 +276,30 @@ need_phone() {
   [ -n "$mounts" ] || fail "no phone found. Plug it in, unlock it and choose 'File transfer' in the USB notification."
 }
 dev_name() { local n; n=$(basename "$1"); echo "${n#*host=}"; }
+
+# ---- what is plugged in right now (quiet checks, never exit) ------------------------------------------------
+# phone: already mounted, or gio can see one to mount
+phone_ready() { [ -n "$(find_mounts)" ] || gio mount -li 2>/dev/null | grep -q 'activation_root=mtp://'; }
+# repo: set, and for a local path its drive is mounted (ssh repos can't be checked cheaply: assumed ok)
+repo_ready() { [ -n "$REPO" ] && { [ -z "$LOCAL_REPO" ] || [ -e "$REPO/config" ]; }; }
+repo_missing_msg() {
+  if [ -z "$REPO" ]; then echo "no Borg repo is set (BORG${BORG_MAJOR}_REPO in $CONF)"
+  else echo "the Borg repo isn't available - is the backup drive plugged in? ($REPO)"; fi
+}
+# mode_blockers MODE -> prints what's missing for MODE (one line each); returns 1 if it can't run.
+# Things a mode can do without (the repo for p2f/p2fb) are not blockers.
+mode_blockers() {
+  local m=$1 out=()
+  case "$m" in p2f|p2b|p2fb|f2p|b2p)
+    phone_ready || out+=("the phone isn't connected - plug it in, unlock it and pick 'File transfer' in the USB notification") ;; esac
+  case "$m" in p2b|f2b|b2f|b2p|clean-folder|prune|compact|check|unlock|transfer)
+    repo_ready || out+=("$(repo_missing_msg)") ;;
+  apply-excludes) case "$TARGET" in borg|both) repo_ready || out+=("$(repo_missing_msg)") ;; esac ;; esac
+  case "$m" in f2b|f2p|clean-folder)
+    ls -d "$DEST"/*/ >/dev/null 2>&1 || out+=("there is no folder copy in $DEST") ;; esac
+  [ ${#out[@]} -eq 0 ] && return 0
+  printf '%s\n' "${out[@]}"; return 1
+}
 # free bytes on the phone (empty if unknown)
 phone_free() { gio info -a filesystem::free "mtp://$(dev_name "$1")/" 2>/dev/null | awk '/filesystem::free/ {print $2}'; }
 
@@ -571,40 +597,58 @@ op_restore() {
   return $rc
 }
 
-# Clean up the folder copy: archive it into Borg (f2b), then delete only the files that the NEW archive
-# is confirmed to hold (regular file, same path, same size). Anything else stays. Asks first (or --yes).
+# Clean up the folder copy. Default: archive it into Borg (f2b) first, then delete only the files that
+# the NEW archive is confirmed to hold (regular file, same path, same size). With --no-backup (CLEAN_NOBACKUP=1)
+# there is no new archive: files are checked against the newest phone-media and phone-full archives already
+# in the repo instead. Anything not found stays. Asks first (or --yes).
+newest_archive() {   # newest_archive SERIES -> ref (empty if none)
+  if [ "$BORG_MAJOR" = 1 ]; then "$BORG" list --glob-archives "$1-*" --sort-by timestamp --last 1 --format '{archive}{NL}' 2>/dev/null
+  else "$BORG" repo-list -a "$1" --sort-by timestamp --format 'aid:{id}{NL}' 2>/dev/null | tail -1; fi
+}
 op_clean_folder() {
-  local d ref out typ size path r n_del=0 b_del=0 n_keep=0 v err failed=0 victims=() kept=() devs=()
+  local d ref out typ size path r n_del=0 b_del=0 n_keep=0 v err failed=0 victims=() kept=() devs=() refs=() s
   for d in "$DEST"/*/; do [ -d "$d" ] && devs+=("${d%/}"); done
   [ ${#devs[@]} -gt 0 ] || { log "no folder copy in $DEST - nothing to clean up"; return 0; }
 
-  log "step 1/3: archiving the folder copy into $BORG_NAME first"
-  op_borg_create computer; r=$?
-  [ $r -ne 2 ] || { log "the Borg backup failed - NOT deleting anything"; return 2; }
+  if [ "$CLEAN_NOBACKUP" = 1 ]; then
+    log "step 1/3: skipping the backup; using the newest archives already in $REPO"
+    borg_check_repo
+    for s in phone-media phone-full; do
+      ref=$(newest_archive "$s"); [ -n "$ref" ] && { refs+=("$ref"); log "  newest $s archive: $ref"; }
+    done
+    [ ${#refs[@]} -gt 0 ] || { log "no phone archives in the repo - NOT deleting anything (back up first)"; return 2; }
+  else
+    log "step 1/3: archiving the folder copy into $BORG_NAME first"
+    op_borg_create computer; r=$?
+    [ $r -ne 2 ] || { log "the Borg backup failed - NOT deleting anything"; return 2; }
+  fi
 
-  log "step 2/3: checking every file against the new archive"
+  log "step 2/3: checking every file against the archive(s)"
   for d in "${devs[@]}"; do
-    ref=${CREATED_REF[$d]:-}
-    if [ -z "$ref" ]; then log "$(basename "$d"): no new archive - keeping all its files"; continue; fi
-    local -A inarch=()
-    if [ "$BORG_MAJOR" = 1 ]; then out=$("$BORG" list --format '{type} {size} {path}{NL}' "::$ref" 2>&1)
-    else out=$("$BORG" list --format '{type} {size} {path}{NL}' "$ref" 2>&1); fi
-    if [ $? -ne 0 ]; then log "$(basename "$d"): could not list archive $ref - keeping all its files: $out"; continue; fi
-    while IFS=' ' read -r typ size path; do [ "$typ" = - ] && inarch["$path"]=$size; done <<< "$out"
-    log "$(basename "$d"): archive $ref holds ${#inarch[@]} file(s)"
+    [ "$CLEAN_NOBACKUP" = 1 ] || refs=(${CREATED_REF[$d]:+"${CREATED_REF[$d]}"})
+    if [ ${#refs[@]} -eq 0 ]; then log "$(basename "$d"): no new archive - keeping all its files"; continue; fi
+    local -A inarch=()   # "size path" of every regular file in the archive(s)
+    for ref in "${refs[@]}"; do
+      if [ "$BORG_MAJOR" = 1 ]; then out=$("$BORG" list --format '{type} {size} {path}{NL}' "::$ref" 2>&1)
+      else out=$("$BORG" list --format '{type} {size} {path}{NL}' "$ref" 2>&1); fi
+      if [ $? -ne 0 ]; then log "could not list archive $ref - not using it: $out"; continue; fi
+      while IFS=' ' read -r typ size path; do [ "$typ" = - ] && inarch["$size $path"]=1; done <<< "$out"
+    done
+    log "$(basename "$d"): checking against ${#inarch[@]} archived file(s)"
     while IFS=' ' read -r size path; do
       [ -n "$path" ] || continue
-      if [ "${inarch[$path]:-x}" = "$size" ]; then victims+=("$d/$path"); n_del=$((n_del+1)); b_del=$((b_del+size))
+      if [ -n "${inarch["$size $path"]:-}" ]; then victims+=("$d/$path"); n_del=$((n_del+1)); b_del=$((b_del+size))
       else kept+=("${d#"$DEST"/}/$path"); n_keep=$((n_keep+1)); fi
     done < <(cd "$d" && find . -type f -printf '%s %P\n')
     unset inarch
   done
 
   if [ $n_keep -gt 0 ]; then
-    log "$n_keep file(s) are NOT in the new archive and will be KEPT, e.g.:"
+    log "$n_keep file(s) are NOT in Borg and will be KEPT, e.g.:"
     for v in "${kept[@]:0:10}"; do log "    $v"; done
     [ $n_keep -gt 10 ] && log "    ... and $((n_keep-10)) more"
-    [ $FULL = 0 ] && log "  (media-only backup: non-media files aren't archived. Use --full / 'Everything' to include them.)"
+    [ "$CLEAN_NOBACKUP" = 1 ] && log "  (not in the newest archives - run the cleanup WITH the backup step to archive them first)"
+    [ "$CLEAN_NOBACKUP" = 0 ] && [ $FULL = 0 ] && log "  (media-only backup: non-media files aren't archived. Use --full / 'Everything' to include them.)"
   fi
   [ $n_del -gt 0 ] || { log "nothing to delete"; return $([ $n_keep -eq 0 ] && echo 0 || echo 1); }
 
@@ -814,6 +858,8 @@ extras_menu() {
       "Create a new Borg repo" \
       "Copy archives to another repo" \
       "Edit exclusions file" "Apply exclusions to existing backups" "Prune old archives" "Compact repo (free space)" "Check repo" "Break a stale lock" "Back") || return 0
+  case "$x" in "Copy archives"*|Prune*|Compact*|Check*|Break*)
+    if ! repo_ready; then echo "Can't do that right now: $(repo_missing_msg)" >&2; read -rp "Press Enter to continue " _; return 0; fi ;; esac
   case "$x" in
     Switch*) m=$(choose "Borg version of that repo" "Borg 1 (stable)" "Borg 2 (experimental)") || return 0
       case "$m" in "Borg 1"*) m=1 ;; *) m=2 ;; esac
@@ -840,6 +886,7 @@ extras_menu() {
     Edit*) x_edit_excludes; return 0 ;;
     Apply*) enc=$(choose "Apply the exclusions to..." "The folder copy" "Borg archives" "Both") || return 0
       case "$enc" in "The folder"*) to=folder ;; Borg*) to=borg ;; *) to=both ;; esac
+      if [ "$to" != folder ] && ! repo_ready; then echo "Can't do that right now: $(repo_missing_msg)" >&2; read -rp "Press Enter to continue " _; return 0; fi
       x_apply_excludes "$to" ;;
     Prune*) x_prune ;;
     Compact*) x_compact ;;
@@ -864,6 +911,13 @@ if [ -z "$MODE" ] && [ $STATUS = 0 ] && [ $LISTARCH = 0 ] && [ $SHOWEX = 0 ]; th
       "$MENU_X") extras_menu; continue ;;
       *) exit 0 ;;
     esac
+    if [ "$MODE" = p2fb ] && ! repo_ready; then
+      echo "Note: $(repo_missing_msg) - only the folder copy will be made." >&2
+    fi
+    if ! why=$(mode_blockers "$MODE"); then
+      echo; echo "Can't do that right now:" >&2; sed 's/^/  - /' <<< "$why" >&2
+      read -rp "Press Enter to go back to the menu " _; MODE=""; continue
+    fi
     break
   done
   ASK=1
@@ -887,7 +941,18 @@ fi
 if [ $LISTARCH = 1 ]; then borg_check_repo; list_archives | cut -d'|' -f1,2; exit 0; fi
 
 case "$MODE" in prune|compact|check|unlock|init|transfer|apply-excludes) ;; p2f|p2b|p2fb|f2b|f2p|b2f|b2p|clean-folder) ;; *) fail "bad --mode '$MODE' (see --help)" ;; esac
-if [ $ASK = 1 ] && [ $FULL_SET = 0 ] && [ "$MODE" != b2f ] && [ "$MODE" != b2p ]; then
+if [ $ASK = 0 ] && ! why=$(mode_blockers "$MODE"); then
+  while IFS= read -r l; do log "cannot run '$MODE': $l"; done <<< "$why"
+  notify "Phone backup could not run" "$(head -1 <<< "$why")"; exit 2
+fi
+if [ $ASK = 1 ] && [ "$MODE" = clean-folder ] && [ "$CLEAN_NOBACKUP" = 0 ]; then
+  bk=$(choose "Back up the folder to Borg before cleaning up?" \
+    "Yes - back up first (safest: catches anything new since the last backup)" \
+    "No - just clean up (files are checked against the newest archives already in Borg)") || exit 0
+  case "$bk" in No*) CLEAN_NOBACKUP=1 ;; esac
+fi
+if [ $ASK = 1 ] && [ $FULL_SET = 0 ] && [ "$MODE" != b2f ] && [ "$MODE" != b2p ] \
+   && ! { [ "$MODE" = clean-folder ] && [ "$CLEAN_NOBACKUP" = 1 ]; }; then
   inc=$(choose "What should be included?" "Images & videos only (default)" "Everything (full backup - can be much bigger)") || exit 0
   case "$inc" in Everything*) FULL=1 ;; esac
 fi
@@ -938,6 +1003,11 @@ case "$MODE" in
   transfer) x_transfer "${TO_MAJOR:-$BORG_MAJOR}" "$TO_REPO" "$DELETE_SRC" || overall=2 ;;
 esac
 
+if [ -n "$borg_step" ] && [ "$MODE" != p2b ] && [ "$MODE" != f2b ] && ! repo_ready; then
+  # p2fb / p2f fallback: the folder part doesn't need the drive, so don't treat its absence as a crash
+  log "skipping the Borg step: $(repo_missing_msg)"
+  [ $overall -eq 0 ] && overall=1; borg_step=""
+fi
 if [ -n "$borg_step" ]; then
   op_borg_create "$borg_step"; r=$?
   if [ $r -eq 2 ]; then
